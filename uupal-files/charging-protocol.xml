@@ -1,0 +1,423 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!DOCTYPE nta PUBLIC '-//Uppaal Team//DTD Flat System 1.1//EN' 'http://www.it.uu.se/research/group/darts/uppaal/flat-1_2.dtd'>
+<nta>
+	<declaration>// Self-organized charging infrastructure: network of timed automata (cf. Fig. 4 of the paper).
+// Scenario: three stations in a row (S0 - S1 - S2, neighbors within 1 m), one home-base cluster, three drones.
+// Time unit: 50 ms.  T_WTO = 20 s, T_TO = 8 s, T_WAIT = 40 s, T_LAND = 30 s, b in [50 ms, 250 ms].
+
+const int ND = 3;                 // number of drones
+const int NS = 3;                 // number of external charging stations
+const int HOME = NS;              // site id of the home-base cluster
+
+typedef int[0, ND-1] did_t;
+typedef int[0, NS-1] sid_t;
+typedef int[0, NS]   site_t;
+
+const int T_WTO   = 400;
+const int T_TO    = 160;
+const int T_WAIT  = 800;
+const int T_LAND  = 600;
+const int B_MIN   = 1;
+const int B_MAX   = 5;
+const int MIN_MAN = 20;           // minimal duration of a takeoff or landing maneuver (1 s)
+
+// true: a granted takeoff or landing may fail and run into its timeout
+// false: granted maneuvers always succeed (use this to check protocol-level liveness)
+const bool MANEUVER_FAILURES = true;
+
+// Candidate fixes for liveness (false = behavior of the current implementation)
+// FALLBACK: after a failed landing attempt, the drone only selects the home-base cluster and waits there without timeout
+// FIFO_HOME: the home-base cluster serves waiting drones in the order of their requests instead of smallest ID first
+const bool FALLBACK = false;
+const bool FIFO_HOME = false;
+
+const bool neigh[NS][NS] = { {false, true, false}, {true, false, true}, {false, true, false} };
+const int site_of[ND] = { 0, 2, HOME };   // initial sites of the drones
+
+bool occ[NS]       = { true, false, true }; // station occupied by a drone
+bool busy_land[NS] = { false, false, false }; // station pending or in maneuver for a landing
+bool man[NS]       = { false, false, false }; // station in Maneuver (holds locks on its neighbors)
+int[0, NS] lk[NS]  = { 0, 0, 0 };          // number of neighbors holding a lock on the station
+
+bool on;                                   // outcome reported with release: drone is on the station afterwards
+
+chan req[NS+1][ND];
+urgent chan grant[NS+1][ND];
+chan reject[NS+1][ND];
+chan cancel[NS+1][ND];
+chan release[NS+1][ND];
+
+// waiting queue of the home-base cluster
+int[0, ND-1] q[ND];
+int[0, ND] qlen = 0;
+
+bool available(int k) {
+    return k == HOME || (!occ[k] &amp;&amp; !busy_land[k]);
+}
+
+bool can_lock(int j) {
+    int n;
+    for (n = 0; n &lt; NS; n++) {
+        if (neigh[j][n] &amp;&amp; man[n]) return false;
+    }
+    return true;
+}
+
+void lock_nb(int j) {
+    int n;
+    for (n = 0; n &lt; NS; n++) {
+        if (neigh[j][n]) lk[n]++;
+    }
+}
+
+void unlock_nb(int j) {
+    int n;
+    for (n = 0; n &lt; NS; n++) {
+        if (neigh[j][n]) lk[n]--;
+    }
+}
+
+void enqueue(int i) { q[qlen] = i; qlen++; }
+
+bool in_queue(int i) {
+    int k;
+    for (k = 0; k &lt; qlen; k++) {
+        if (q[k] == i) return true;
+    }
+    return false;
+}
+
+void remove_q(int i) {
+    int k;
+    int w = 0;
+    for (k = 0; k &lt; qlen; k++) {
+        if (q[k] != i) { q[w] = q[k]; w++; }
+    }
+    qlen = w;
+}
+
+int min_q() {
+    int k;
+    int m = q[0];
+    for (k = 1; k &lt; qlen; k++) {
+        if (q[k] &lt; m) m = q[k];
+    }
+    return m;
+}</declaration>
+	<template>
+		<name>Drone</name>
+		<parameter>const did_t id</parameter>
+		<declaration>clock x;
+site_t s = site_of[id];
+bool failed = false;</declaration>
+		<location id="d_on" x="0" y="0">
+			<name x="-20" y="-34">OnSite</name>
+		</location>
+		<location id="d_wto" x="250" y="0">
+			<name x="230" y="-34">WaitTakeoff</name>
+			<label kind="invariant" x="230" y="17">x &lt;= T_WTO</label>
+		</location>
+		<location id="d_to" x="500" y="0">
+			<name x="480" y="-34">TakingOff</name>
+			<label kind="invariant" x="480" y="17">x &lt;= T_TO</label>
+		</location>
+		<location id="d_fly" x="750" y="0">
+			<name x="730" y="-34">Flying</name>
+		</location>
+		<location id="d_sel" x="750" y="250">
+			<name x="730" y="270">Select</name>
+			<committed/>
+		</location>
+		<location id="d_wl" x="500" y="250">
+			<name x="480" y="270">WaitLand</name>
+			<label kind="invariant" x="480" y="287">x &lt;= T_WAIT</label>
+		</location>
+		<location id="d_wh" x="500" y="450">
+			<name x="480" y="470">WaitHome</name>
+		</location>
+		<location id="d_land" x="250" y="250">
+			<name x="230" y="270">Landing</name>
+			<label kind="invariant" x="230" y="287">x &lt;= T_LAND</label>
+		</location>
+		<init ref="d_on"/>
+		<transition>
+			<source ref="d_on"/>
+			<target ref="d_wto"/>
+			<label kind="synchronisation" x="80" y="-20">req[s][id]!</label>
+			<label kind="assignment" x="80" y="0">x = 0</label>
+		</transition>
+		<transition>
+			<source ref="d_wto"/>
+			<target ref="d_to"/>
+			<label kind="synchronisation" x="330" y="-20">grant[s][id]?</label>
+			<label kind="assignment" x="330" y="0">x = 0</label>
+		</transition>
+		<transition>
+			<source ref="d_wto"/>
+			<target ref="d_on"/>
+			<label kind="synchronisation" x="80" y="-80">reject[s][id]?</label>
+			<nail x="125" y="-70"/>
+		</transition>
+		<transition>
+			<source ref="d_wto"/>
+			<target ref="d_on"/>
+			<label kind="guard" x="80" y="-140">x == T_WTO</label>
+			<label kind="synchronisation" x="80" y="-120">cancel[s][id]!</label>
+			<nail x="125" y="-110"/>
+		</transition>
+		<transition>
+			<source ref="d_to"/>
+			<target ref="d_fly"/>
+			<label kind="guard" x="580" y="-40">x &gt;= MIN_MAN</label>
+			<label kind="synchronisation" x="580" y="-20">release[s][id]!</label>
+			<label kind="assignment" x="580" y="0">on = false</label>
+		</transition>
+		<transition>
+			<source ref="d_to"/>
+			<target ref="d_on"/>
+			<label kind="guard" x="200" y="60">MANEUVER_FAILURES &amp;&amp; x == T_TO</label>
+			<label kind="synchronisation" x="200" y="80">release[s][id]!</label>
+			<label kind="assignment" x="200" y="100">on = true</label>
+			<nail x="250" y="100"/>
+		</transition>
+		<transition>
+			<source ref="d_fly"/>
+			<target ref="d_sel"/>
+		</transition>
+		<transition>
+			<source ref="d_sel"/>
+			<target ref="d_wl"/>
+			<label kind="select" x="560" y="190">k : site_t</label>
+			<label kind="guard" x="560" y="205">available(k) &amp;&amp; !(FALLBACK &amp;&amp; failed)</label>
+			<label kind="synchronisation" x="560" y="220">req[k][id]!</label>
+			<label kind="assignment" x="560" y="235">s = k, x = 0</label>
+		</transition>
+		<transition>
+			<source ref="d_sel"/>
+			<target ref="d_wh"/>
+			<label kind="guard" x="660" y="380">FALLBACK &amp;&amp; failed</label>
+			<label kind="synchronisation" x="660" y="400">req[HOME][id]!</label>
+			<label kind="assignment" x="660" y="420">s = HOME, x = 0</label>
+		</transition>
+		<transition>
+			<source ref="d_wh"/>
+			<target ref="d_land"/>
+			<label kind="synchronisation" x="300" y="400">grant[HOME][id]?</label>
+			<label kind="assignment" x="300" y="420">x = 0</label>
+		</transition>
+		<transition>
+			<source ref="d_wl"/>
+			<target ref="d_land"/>
+			<label kind="synchronisation" x="330" y="230">grant[s][id]?</label>
+			<label kind="assignment" x="330" y="250">x = 0</label>
+		</transition>
+		<transition>
+			<source ref="d_wl"/>
+			<target ref="d_sel"/>
+			<label kind="synchronisation" x="580" y="320">reject[s][id]?</label>
+			<label kind="assignment" x="580" y="335">failed = true</label>
+			<nail x="625" y="320"/>
+		</transition>
+		<transition>
+			<source ref="d_wl"/>
+			<target ref="d_sel"/>
+			<label kind="guard" x="580" y="350">x == T_WAIT</label>
+			<label kind="synchronisation" x="580" y="370">cancel[s][id]!</label>
+			<label kind="assignment" x="580" y="385">failed = true</label>
+			<nail x="625" y="360"/>
+		</transition>
+		<transition>
+			<source ref="d_land"/>
+			<target ref="d_on"/>
+			<label kind="guard" x="20" y="120">x &gt;= MIN_MAN</label>
+			<label kind="synchronisation" x="20" y="140">release[s][id]!</label>
+			<label kind="assignment" x="20" y="160">on = true, failed = false</label>
+		</transition>
+		<transition>
+			<source ref="d_land"/>
+			<target ref="d_sel"/>
+			<label kind="guard" x="450" y="140">MANEUVER_FAILURES &amp;&amp; x == T_LAND</label>
+			<label kind="synchronisation" x="450" y="160">release[s][id]!</label>
+			<label kind="assignment" x="450" y="180">on = false, failed = true</label>
+			<nail x="500" y="150"/>
+		</transition>
+	</template>
+	<template>
+		<name>Station</name>
+		<parameter>const sid_t j</parameter>
+		<declaration>clock y, z;
+did_t h = 0;
+int[0, B_MAX] b = 0;</declaration>
+		<location id="s_idle" x="0" y="0">
+			<name x="-20" y="-34">Idle</name>
+		</location>
+		<location id="s_pend" x="300" y="0">
+			<name x="280" y="-34">Pending</name>
+			<label kind="invariant" x="280" y="17">y &lt;= T_WAIT &amp;&amp; z &lt;= b</label>
+		</location>
+		<location id="s_acq" x="300" y="250">
+			<name x="280" y="270">Acquiring</name>
+			<committed/>
+		</location>
+		<location id="s_man" x="0" y="250">
+			<name x="-20" y="270">Maneuver</name>
+		</location>
+		<init ref="s_idle"/>
+		<transition>
+			<source ref="s_idle"/>
+			<target ref="s_pend"/>
+			<label kind="select" x="80" y="-60">i : did_t</label>
+			<label kind="synchronisation" x="80" y="-40">req[j][i]?</label>
+			<label kind="assignment" x="80" y="-20">h = i, y = 0, z = 0, b = 0, busy_land[j] = !occ[j]</label>
+		</transition>
+		<transition>
+			<source ref="s_pend"/>
+			<target ref="s_idle"/>
+			<label kind="synchronisation" x="80" y="40">cancel[j][h]?</label>
+			<label kind="assignment" x="80" y="60">busy_land[j] = false</label>
+			<nail x="150" y="60"/>
+		</transition>
+		<transition>
+			<source ref="s_pend"/>
+			<target ref="s_idle"/>
+			<label kind="guard" x="80" y="90">y == T_WAIT</label>
+			<label kind="synchronisation" x="80" y="110">reject[j][h]!</label>
+			<label kind="assignment" x="80" y="130">busy_land[j] = false</label>
+			<nail x="150" y="100"/>
+		</transition>
+		<transition>
+			<source ref="s_pend"/>
+			<target ref="s_pend"/>
+			<label kind="select" x="380" y="-80">nb : int[B_MIN, B_MAX]</label>
+			<label kind="guard" x="380" y="-60">lk[j] &gt; 0 &amp;&amp; z == b</label>
+			<label kind="assignment" x="380" y="-40">z = 0, b = nb</label>
+			<nail x="380" y="-30"/>
+			<nail x="380" y="30"/>
+		</transition>
+		<transition>
+			<source ref="s_pend"/>
+			<target ref="s_acq"/>
+			<label kind="guard" x="310" y="110">lk[j] == 0 &amp;&amp; z == b</label>
+		</transition>
+		<transition>
+			<source ref="s_acq"/>
+			<target ref="s_pend"/>
+			<label kind="select" x="420" y="100">nb : int[B_MIN, B_MAX]</label>
+			<label kind="guard" x="420" y="120">!can_lock(j)</label>
+			<label kind="assignment" x="420" y="140">z = 0, b = nb</label>
+			<nail x="400" y="125"/>
+		</transition>
+		<transition>
+			<source ref="s_acq"/>
+			<target ref="s_man"/>
+			<label kind="guard" x="100" y="210">can_lock(j)</label>
+			<label kind="synchronisation" x="100" y="230">grant[j][h]!</label>
+			<label kind="assignment" x="100" y="250">lock_nb(j), man[j] = true</label>
+		</transition>
+		<transition>
+			<source ref="s_man"/>
+			<target ref="s_idle"/>
+			<label kind="synchronisation" x="-180" y="100">release[j][h]?</label>
+			<label kind="assignment" x="-180" y="120">unlock_nb(j), man[j] = false,
+occ[j] = on, busy_land[j] = false</label>
+		</transition>
+	</template>
+	<template>
+		<name>Home</name>
+		<declaration>did_t h = 0;</declaration>
+		<location id="h_free" x="0" y="0">
+			<name x="-20" y="-34">Free</name>
+		</location>
+		<location id="h_busy" x="0" y="250">
+			<name x="-20" y="270">Busy</name>
+		</location>
+		<init ref="h_free"/>
+		<transition>
+			<source ref="h_free"/>
+			<target ref="h_busy"/>
+			<label kind="select" x="-200" y="80">i : did_t</label>
+			<label kind="guard" x="-200" y="100">qlen &gt; 0 &amp;&amp; i == (FIFO_HOME ? q[0] : min_q())</label>
+			<label kind="synchronisation" x="-200" y="120">grant[HOME][i]!</label>
+			<label kind="assignment" x="-200" y="140">h = i, remove_q(i)</label>
+			<nail x="-60" y="125"/>
+		</transition>
+		<transition>
+			<source ref="h_busy"/>
+			<target ref="h_free"/>
+			<label kind="synchronisation" x="70" y="100">release[HOME][h]?</label>
+			<nail x="60" y="110"/>
+		</transition>
+		<transition>
+			<source ref="h_busy"/>
+			<target ref="h_free"/>
+			<label kind="synchronisation" x="70" y="150">cancel[HOME][h]?</label>
+			<nail x="80" y="140"/>
+		</transition>
+		<transition>
+			<source ref="h_free"/>
+			<target ref="h_free"/>
+			<label kind="select" x="60" y="-80">i : did_t</label>
+			<label kind="synchronisation" x="60" y="-60">req[HOME][i]?</label>
+			<label kind="assignment" x="60" y="-40">enqueue(i)</label>
+			<nail x="60" y="-40"/>
+			<nail x="60" y="20"/>
+		</transition>
+		<transition>
+			<source ref="h_free"/>
+			<target ref="h_free"/>
+			<label kind="select" x="120" y="-80">i : did_t</label>
+			<label kind="guard" x="120" y="-60">in_queue(i)</label>
+			<label kind="synchronisation" x="120" y="-40">cancel[HOME][i]?</label>
+			<label kind="assignment" x="120" y="-20">remove_q(i)</label>
+			<nail x="110" y="-40"/>
+			<nail x="110" y="20"/>
+		</transition>
+		<transition>
+			<source ref="h_busy"/>
+			<target ref="h_busy"/>
+			<label kind="select" x="60" y="200">i : did_t</label>
+			<label kind="synchronisation" x="60" y="220">req[HOME][i]?</label>
+			<label kind="assignment" x="60" y="240">enqueue(i)</label>
+			<nail x="60" y="230"/>
+			<nail x="60" y="290"/>
+		</transition>
+		<transition>
+			<source ref="h_busy"/>
+			<target ref="h_busy"/>
+			<label kind="select" x="120" y="270">i : did_t</label>
+			<label kind="guard" x="120" y="290">i != h &amp;&amp; in_queue(i)</label>
+			<label kind="synchronisation" x="120" y="310">cancel[HOME][i]?</label>
+			<label kind="assignment" x="120" y="330">remove_q(i)</label>
+			<nail x="110" y="290"/>
+			<nail x="110" y="330"/>
+		</transition>
+	</template>
+	<system>// One process per drone and per station, plus the home-base cluster.
+system Drone, Station, Home;</system>
+	<queries>
+		<query>
+			<formula>A[] not deadlock</formula>
+			<comment>No deadlock or timelock (expected: satisfied).</comment>
+		</query>
+		<query>
+			<formula>A[] forall (a : sid_t) forall (c : sid_t) (neigh[a][c] imply !(Station(a).Maneuver &amp;&amp; Station(c).Maneuver))</formula>
+			<comment>P3: no two neighboring stations execute maneuvers concurrently (expected: satisfied).</comment>
+		</query>
+		<query>
+			<formula>A[] forall (d1 : did_t) forall (d2 : did_t) ((d1 != d2 &amp;&amp; (Drone(d1).TakingOff || Drone(d1).Landing) &amp;&amp; (Drone(d2).TakingOff || Drone(d2).Landing) &amp;&amp; Drone(d1).s != HOME) imply Drone(d1).s != Drone(d2).s)</formula>
+			<comment>P1: at most one drone holds the right of an external station (expected: satisfied).</comment>
+		</query>
+		<query>
+			<formula>A[] forall (d1 : did_t) forall (d2 : did_t) ((d1 != d2 &amp;&amp; Drone(d1).OnSite &amp;&amp; Drone(d2).OnSite) imply (Drone(d1).s != Drone(d2).s || Drone(d1).s == HOME))</formula>
+			<comment>No two drones sit on the same external station (expected: satisfied).</comment>
+		</query>
+		<query>
+			<formula>A[] forall (k : sid_t) (lk[k] == sum (n : sid_t) ((neigh[k][n] &amp;&amp; man[n]) ? 1 : 0))</formula>
+			<comment>Lock counters are consistent with the neighbors in Maneuver (expected: satisfied).</comment>
+		</query>
+		<query>
+			<formula>Drone(2).Select --&gt; Drone(2).OnSite</formula>
+			<comment>P6 for drone 2: every landing request eventually leads to a landing (expected: NOT satisfied for the implementation. With MANEUVER_FAILURES = false, FALLBACK = true and FIFO_HOME = true it is expected to be satisfied).</comment>
+		</query>
+	</queries>
+</nta>
