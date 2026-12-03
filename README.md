@@ -5,7 +5,8 @@ This repository provides supplementary materials for the journal article:
 
 ## Repository Structure
 
-- [`evaluation-data-and-tools/`](./evaluation-data-and-tool) — recorded datasets and evaluation tools used for empirical experiments.
+- [`evaluation-data-and-tool/`](./evaluation-data-and-tool) — recorded datasets and evaluation tools used for empirical experiments.
+- [`uppaal-files/`](./uppaal-files) — timed automata model of the charging protocol (UPPAAL 5.0) and an independent explicit-state checker used for the model checking in Section 5.4. See [`uppaal-files/README.md`](./uppaal-files/README.md) for reproduction steps and results.
 
 ## Supplementary Content
 
@@ -13,6 +14,7 @@ The supplementary material includes:
 
 - recorded experiment data,
 - simulation and real-world comparison scenarios,
+- the formal model of the charging protocol and the scripts to reproduce the model checking results,
 - video material of representative runs.
 
 ## Related Publications
